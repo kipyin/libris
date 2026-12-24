@@ -5,6 +5,7 @@ import (
 	"log"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 )
 
 func main() {
@@ -15,6 +16,7 @@ func main() {
 	defer svc.Close()
 
 	mygo.Bind(svc)
+	mygo.Use(updater.Plugin)
 
 	mygo.App.WhenReady(func() {
 		mygo.NewWindow(mygo.WindowOptions{
