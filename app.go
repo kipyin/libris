@@ -4,16 +4,19 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo"
 	_ "modernc.org/sqlite"
 )
 
@@ -62,11 +65,55 @@ func newService() (*Service, error) {
 		baseURL: fmt.Sprintf("http://%s", ln.Addr().String()),
 		files:   map[int64]string{},
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/pdf/", s.servePDF)
-	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	s.srv = &http.Server{Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second}
 	go s.srv.Serve(ln)
 	return s, nil
+}
+
+// handler wires the PDF route and the CORS policy: only the app's own webview
+// origins (and localhost dev servers) may read PDF bytes from the loopback port.
+func (s *Service) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/pdf/", s.servePDF)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			if !allowedOrigin(origin) {
+				http.Error(w, "origin not allowed", http.StatusForbidden)
+				return
+			}
+			h := w.Header()
+			h.Set("Access-Control-Allow-Origin", origin)
+			h.Set("Vary", "Origin")
+			h.Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+			h.Set("Access-Control-Allow-Headers", "Range, If-Range, If-None-Match, If-Modified-Since")
+			h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length, Content-Type")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// allowedOrigin permits the MyGo webview origins and loopback dev servers.
+func allowedOrigin(origin string) bool {
+	switch origin {
+	case "mygo://localhost", "http://mygo.localhost", "https://mygo.localhost":
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := u.Hostname()
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 func migrate(db *sql.DB) error {
@@ -122,14 +169,11 @@ func (s *Service) AddBookPath(path string) (Book, error) {
 	}
 	title := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	now := time.Now().Unix()
-	res, err := s.db.Exec(`INSERT INTO books(title, path, size, added) VALUES(?,?,?,?)
-		ON CONFLICT(path) DO UPDATE SET size=excluded.size`, title, path, fi.Size(), now)
+	var id int64
+	err = s.db.QueryRow(`INSERT INTO books(title, path, size, added) VALUES(?,?,?,?)
+		ON CONFLICT(path) DO UPDATE SET size=excluded.size RETURNING id`, title, path, fi.Size(), now).Scan(&id)
 	if err != nil {
 		return Book{}, err
-	}
-	id, _ := res.LastInsertId()
-	if id == 0 {
-		_ = s.db.QueryRow(`SELECT id FROM books WHERE path=?`, path).Scan(&id)
 	}
 	s.mu.Lock()
 	s.files[id] = path
@@ -137,19 +181,70 @@ func (s *Service) AddBookPath(path string) (Book, error) {
 	return Book{ID: id, Title: title, Path: path, Size: fi.Size(), Added: now}, nil
 }
 
+// AddPaths records several PDFs in one call and returns their books.
+func (s *Service) AddPaths(paths []string) ([]Book, error) {
+	books := make([]Book, 0, len(paths))
+	for _, p := range paths {
+		b, err := s.AddBookPath(p)
+		if err != nil {
+			return books, err
+		}
+		books = append(books, b)
+	}
+	return books, nil
+}
+
+// ImportDialog shows the native PDF picker and registers the chosen files.
+// Files stay where they are; the Go server streams them by path.
+func (s *Service) ImportDialog(ctx context.Context) ([]Book, error) {
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:   mygo.CallerWindow(ctx),
+		Title:    "Add PDFs",
+		Multiple: true,
+		Filters:  []mygo.FileFilter{{Name: "PDF", Extensions: []string{"pdf"}, MIMETypes: []string{"application/pdf"}}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return []Book{}, nil
+	}
+	return s.AddPaths(paths)
+}
+
+// RemoveBook forgets a book in the library database (the file itself is kept).
+func (s *Service) RemoveBook(bookID int64) error {
+	if _, err := s.db.Exec(`DELETE FROM books WHERE id=?`, bookID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.files, bookID)
+	s.mu.Unlock()
+	return nil
+}
+
+// pathFor returns the path of a registered book, loading it from the DB after a restart.
+func (s *Service) pathFor(bookID int64) (string, bool) {
+	s.mu.Lock()
+	path, ok := s.files[bookID]
+	s.mu.Unlock()
+	if ok {
+		return path, true
+	}
+	var p string
+	if err := s.db.QueryRow(`SELECT path FROM books WHERE id=?`, bookID).Scan(&p); err != nil {
+		return "", false
+	}
+	s.mu.Lock()
+	s.files[bookID] = p
+	s.mu.Unlock()
+	return p, true
+}
+
 // PDFURL returns a loopback URL that pdf.js can stream with Range requests.
 func (s *Service) PDFURL(bookID int64) (string, error) {
-	s.mu.Lock()
-	_, ok := s.files[bookID]
-	s.mu.Unlock()
-	if !ok {
-		var p string
-		if err := s.db.QueryRow(`SELECT path FROM books WHERE id=?`, bookID).Scan(&p); err != nil {
-			return "", err
-		}
-		s.mu.Lock()
-		s.files[bookID] = p
-		s.mu.Unlock()
+	if _, ok := s.pathFor(bookID); !ok {
+		return "", fmt.Errorf("book %d not found", bookID)
 	}
 	return fmt.Sprintf("%s/pdf/%d.pdf", s.baseURL, bookID), nil
 }
@@ -160,9 +255,7 @@ func (s *Service) servePDF(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.mu.Lock()
-	path, ok := s.files[id]
-	s.mu.Unlock()
+	path, ok := s.pathFor(id)
 	if !ok {
 		http.NotFound(w, r)
 		return
