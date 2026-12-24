@@ -10,8 +10,85 @@ import { unzip, zip } from './zip.js';
 const VERSION = 1;
 const NOT_KEPT = /^folio\.(hint\.|test)/;
 
-/** → a File. `step(i, n, title)` as it goes. */
+function folioZipName(made) {
+  const day = [made.getFullYear(), made.getMonth() + 1, made.getDate()].map((x) => String(x).padStart(2, '0')).join('-');
+  return `Folio ${day}.zip`;
+}
+
+/** `PDFs/<author - title>.pdf`, with the same sanitizing and dedup as the browser ZIP. */
+function pdfEntryName(m, names) {
+  const base = [m.author, m.title].filter(Boolean).join(' - ').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 110) || m.id;
+  let name = base;
+  for (let k = 2; names.has(name.toLowerCase()); k++) name = `${base} (${k})`;
+  names.add(name.toLowerCase());
+  return `PDFs/${name}.pdf`;
+}
+
+function keptSettings() {
+  const settings = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith('folio.') && !NOT_KEPT.test(k)) settings[k] = localStorage.getItem(k);
+  }
+  return settings;
+}
+
+function nativeCall() {
+  const call = globalThis.mygo && globalThis.mygo.call;
+  return typeof call === 'function' ? call : null;
+}
+
+async function postZipEntry(uploadUrl, name, body) {
+  const res = await fetch(`${uploadUrl}?name=${encodeURIComponent(name)}`, { method: 'POST', body });
+  if (!res.ok) throw new Error(`Backup upload failed (${res.status}) for ${name}`);
+}
+
+/**
+ * Desktop backup: the save dialog and the ZIP live in Go. Native PDFs are copied from the
+ * allowlisted path; IndexedDB books and covers are posted as Blobs, never as ArrayBuffers.
+ */
+async function makeNativeBackup(call, metas, step) {
+  const made = new Date();
+  const session = await call('Service.BackupBegin', folioZipName(made));
+  if (!session || session.canceled) return { savedNative: true, canceled: true };
+  try {
+    const names = new Set();
+    const books = [];
+    const marks = {};
+    const planned = [];
+    for (const m of metas) {
+      const file = pdfEntryName(m, names);
+      books.push({ ...m, file });
+      const its = await store.getMarks(m.id);
+      if (its.size) marks[m.id] = [...its];
+      planned.push({ m, file });
+    }
+    const json = JSON.stringify({ folio: VERSION, made: made.toISOString(), books, marks, shelves: loadShelves(), settings: keptSettings() });
+    await postZipEntry(session.uploadUrl, 'library.json', json);
+    for (let i = 0; i < planned.length; i++) {
+      const { m, file } = planned[i];
+      step(i, planned.length, m.title);
+      if (m.nativeId != null) await call('Service.BackupAddNativeBook', session.jobId, Number(m.nativeId), file);
+      else {
+        const pdf = await store.getFile(m.id);
+        if (!pdf) throw new Error(`The PDF file for "${m.title || m.id}" is missing.`);
+        await postZipEntry(session.uploadUrl, file, pdf);
+      }
+      const cover = await store.getCover(m.id);
+      if (cover) await postZipEntry(session.uploadUrl, `covers/${m.id}.jpg`, cover);
+    }
+    await call('Service.BackupCommit', session.jobId);
+    return { savedNative: true, canceled: false, path: session.path };
+  } catch (err) {
+    await call('Service.BackupAbort', session.jobId).catch(() => {});
+    throw err;
+  }
+}
+
+/** → a File, or `{ savedNative, canceled, path }` when the desktop Go pipeline is used. `step(i, n, title)` as it goes. */
 export async function makeBackup(metas, step = () => {}) {
+  const call = nativeCall();
+  if (call) return makeNativeBackup(call, metas, step);
   const files = [];
   const books = [];
   const marks = {};
@@ -19,27 +96,18 @@ export async function makeBackup(metas, step = () => {}) {
   for (const m of metas) {
     const pdf = await loadBookBlob(m);
     if (!pdf) throw new Error(`The PDF file for "${m.title || m.id}" is missing.`);
-    const base = [m.author, m.title].filter(Boolean).join(' - ').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 110) || m.id;
-    let name = base;
-    for (let k = 2; names.has(name.toLowerCase()); k++) name = `${base} (${k})`;
-    names.add(name.toLowerCase());
+    const file = pdfEntryName(m, names);
     const cover = await store.getCover(m.id);
-    files.push({ name: `PDFs/${name}.pdf`, blob: pdf, title: m.title });
+    files.push({ name: file, blob: pdf, title: m.title });
     if (cover) files.push({ name: `covers/${m.id}.jpg`, blob: cover, title: m.title });
-    books.push({ ...m, file: `PDFs/${name}.pdf` });
+    books.push({ ...m, file });
     const its = await store.getMarks(m.id);
     if (its.size) marks[m.id] = [...its];
   }
-  const settings = {};
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i);
-    if (k.startsWith('folio.') && !NOT_KEPT.test(k)) settings[k] = localStorage.getItem(k);
-  }
   const made = new Date();
-  const json = new Blob([JSON.stringify({ folio: VERSION, made: made.toISOString(), books, marks, shelves: loadShelves(), settings })], { type: 'application/json' });
+  const json = new Blob([JSON.stringify({ folio: VERSION, made: made.toISOString(), books, marks, shelves: loadShelves(), settings: keptSettings() })], { type: 'application/json' });
   const out = await zip([{ name: 'library.json', blob: json }, ...files], (i) => step(i, files.length + 1, i ? files[i - 1].title : ''));
-  const day = [made.getFullYear(), made.getMonth() + 1, made.getDate()].map((x) => String(x).padStart(2, '0')).join('-');
-  return new File([out], `Folio ${day}.zip`, { type: 'application/zip' });
+  return new File([out], folioZipName(made), { type: 'application/zip' });
 }
 
 /** Is this file a backup? → what is in it, or null. */

@@ -40,6 +40,7 @@ type Service struct {
 	token   string
 	mu      sync.Mutex
 	files   map[int64]string // book id -> absolute path, only paths the user has added
+	backups map[string]*backupSession
 }
 
 func newService() (*Service, error) {
@@ -75,6 +76,7 @@ func newService() (*Service, error) {
 		baseURL: fmt.Sprintf("http://%s", ln.Addr().String()),
 		token:   token,
 		files:   map[int64]string{},
+		backups: map[string]*backupSession{},
 	}
 	s.srv = &http.Server{Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second}
 	go s.srv.Serve(ln)
@@ -86,6 +88,7 @@ func newService() (*Service, error) {
 func (s *Service) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
+		backup := strings.HasPrefix(r.URL.Path, "/backup/")
 		if origin != "" {
 			if !allowedOrigin(origin) {
 				http.Error(w, "origin not allowed", http.StatusForbidden)
@@ -94,12 +97,26 @@ func (s *Service) handler() http.Handler {
 			h := w.Header()
 			h.Set("Access-Control-Allow-Origin", origin)
 			h.Set("Vary", "Origin")
-			h.Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-			h.Set("Access-Control-Allow-Headers", "Range, If-Range, If-None-Match, If-Modified-Since")
+			if backup {
+				h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+			} else {
+				h.Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+			}
+			h.Set("Access-Control-Allow-Headers", "Range, If-Range, If-None-Match, If-Modified-Since, Content-Type")
 			h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length, Content-Type")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// POST is only the backup upload. /pdf/ stays GET, HEAD, OPTIONS.
+		if backup {
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "POST, OPTIONS")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			s.serveBackupEntry(w, r)
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -151,8 +168,13 @@ CREATE TABLE IF NOT EXISTS annotations (
 }
 
 func (s *Service) Close() {
-	s.srv.Close()
-	s.db.Close()
+	s.abortAllBackups()
+	if s.srv != nil {
+		s.srv.Close()
+	}
+	if s.db != nil {
+		s.db.Close()
+	}
 }
 
 // ListBooks returns the shelf. Cheap: no PDF bytes touched.

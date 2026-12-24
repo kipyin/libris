@@ -28,7 +28,7 @@ func newTestService(t *testing.T) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Service{db: db, files: map[int64]string{}, token: token}
+	return &Service{db: db, files: map[int64]string{}, backups: map[string]*backupSession{}, token: token}
 }
 
 func writeTestPDF(t *testing.T, size int) string {

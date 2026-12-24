@@ -941,7 +941,14 @@ class App {
   async exportBook(meta) {
     try {
       this.ui.toast('Exporting…', 6000);
-      const { blob, name, count } = await exportAnnotated(meta);
+      const res = await exportAnnotated(meta);
+      if (res.savedNative) {
+        this.ui.hideToast();
+        if (res.canceled) return;
+        this.ui.toast(res.count ? `Exported with ${res.count} mark${res.count === 1 ? '' : 's'}` : 'Exported');
+        return;
+      }
+      const { blob, name, count } = res;
       if (await this.giveFile(new File([blob], name, { type: 'application/pdf' }), meta.title)) this.ui.toast(count ? `Exported with ${count} mark${count === 1 ? '' : 's'}` : 'Exported');
     } catch (err) {
       console.error(err);
@@ -980,6 +987,10 @@ class App {
       this.saveNow();
       const file = await makeBackup(this.metas, (i, n, title) => this.ui.toast(title || 'Backup', 60000, (i + 0.5) / n));
       this.ui.hideToast();
+      if (file && file.savedNative) {
+        if (!file.canceled) this.ui.toast(`${this.metas.length} ${this.metas.length === 1 ? 'book' : 'books'} saved`, 3000);
+        return;
+      }
       if (await this.giveFile(file, 'Folio')) this.ui.toast(`${this.metas.length} ${this.metas.length === 1 ? 'book' : 'books'} saved`, 3000);
     } catch (err) {
       console.error('backup', err);
