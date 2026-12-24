@@ -5,12 +5,9 @@ export default defineConfig({
   name: "Libris",
   identifier: "com.kipyin.libris",
   version: "0.1.0",
+  frontendDist: "frontend",
   macos: {
     signingIdentity: "Developer ID Application: YOUR NAME (TEAMID)",
     notarize: { keychainProfile: "notary" },
-  },
-  updates: {
-    publicKey: "REPLACE_WITH_mygo-update.pub_CONTENTS",
-    github: "kipyin/libris",
   },
 });

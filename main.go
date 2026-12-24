@@ -19,7 +19,7 @@ func main() {
 	mygo.App.WhenReady(func() {
 		mygo.NewWindow(mygo.WindowOptions{
 			Title: "Libris",
-			URL:   "/",
+			URL:   "/app/",
 		})
 	})
 
