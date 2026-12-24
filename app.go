@@ -5,13 +5,17 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,11 +37,17 @@ type Service struct {
 	srv     *http.Server
 	ln      net.Listener
 	baseURL string
+	token   string
 	mu      sync.Mutex
 	files   map[int64]string // book id -> absolute path, only paths the user has added
 }
 
 func newService() (*Service, error) {
+	// Before the listener: a rand failure must not leave a bound port behind.
+	token, err := generateToken()
+	if err != nil {
+		return nil, err
+	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return nil, err
@@ -63,6 +73,7 @@ func newService() (*Service, error) {
 		db:      db,
 		ln:      ln,
 		baseURL: fmt.Sprintf("http://%s", ln.Addr().String()),
+		token:   token,
 		files:   map[int64]string{},
 	}
 	s.srv = &http.Server{Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second}
@@ -73,8 +84,6 @@ func newService() (*Service, error) {
 // handler wires the PDF route and the CORS policy: only the app's own webview
 // origins (and localhost dev servers) may read PDF bytes from the loopback port.
 func (s *Service) handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/pdf/", s.servePDF)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" {
@@ -98,7 +107,13 @@ func (s *Service) handler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		mux.ServeHTTP(w, r)
+		// Go 1.22+ ServeMux collapses repeated slashes before the handler,
+		// which would hide an empty token segment.
+		if strings.HasPrefix(r.URL.Path, "/pdf/") {
+			s.servePDF(w, r)
+			return
+		}
+		http.NotFound(w, r)
 	})
 }
 
@@ -241,17 +256,42 @@ func (s *Service) pathFor(bookID int64) (string, bool) {
 	return p, true
 }
 
+func generateToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// ConstantTimeCompare treats two empty strings as equal.
+func (s *Service) validateToken(got string) bool {
+	if s.token == "" || got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
+}
+
 // PDFURL returns a loopback URL that pdf.js can stream with Range requests.
 func (s *Service) PDFURL(bookID int64) (string, error) {
 	if _, ok := s.pathFor(bookID); !ok {
 		return "", fmt.Errorf("book %d not found", bookID)
 	}
-	return fmt.Sprintf("%s/pdf/%d.pdf", s.baseURL, bookID), nil
+	return fmt.Sprintf("%s/pdf/%s/%d.pdf", s.baseURL, s.token, bookID), nil
 }
 
 func (s *Service) servePDF(w http.ResponseWriter, r *http.Request) {
-	var id int64
-	if _, err := fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/pdf/"), "%d.pdf", &id); err != nil {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/pdf/"), "/")
+	if len(parts) != 2 || !s.validateToken(parts[0]) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if !strings.HasSuffix(parts[1], ".pdf") {
+		http.NotFound(w, r)
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSuffix(parts[1], ".pdf"), 10, 64)
+	if err != nil || id <= 0 {
 		http.NotFound(w, r)
 		return
 	}
