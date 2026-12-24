@@ -140,8 +140,11 @@ func appendAnnotations(dst *os.File, src io.ReadSeeker, size int64, req ExportAn
 	if err != nil {
 		return 0, err
 	}
-	if doc.trailer.get("Encrypt") != nil {
-		return 0, errEncrypted
+	// A PDF null is an absent value. /Encrypt null is not an encryption dictionary.
+	if v := doc.trailer.get("Encrypt"); v != nil {
+		if _, isNull := v.(pdfNull); !isNull {
+			return 0, errEncrypted
+		}
 	}
 	wanted := map[int][]AnnotatedStroke{}
 	for _, p := range req.Pages {
@@ -961,18 +964,153 @@ func decodeStream(st *pdfStream) ([]byte, error) {
 		switch name {
 		case "FlateDecode":
 			data, err = zlibDecode(data)
-			if err != nil {
-				return nil, err
-			}
-			data, err = undoPredictor(data, parmAt(st.dict.get("DecodeParms"), i))
-			if err != nil {
-				return nil, err
-			}
+		case "ASCIIHexDecode":
+			data, err = asciiHexDecode(data)
+		case "ASCII85Decode":
+			data, err = ascii85Decode(data)
 		default:
 			return nil, fmt.Errorf("unsupported filter %s", name)
 		}
+		if err != nil {
+			return nil, err
+		}
+		data, err = undoPredictor(data, parmAt(st.dict.get("DecodeParms"), i))
+		if err != nil {
+			return nil, err
+		}
 	}
 	return data, nil
+}
+
+func asciiHexDecode(b []byte) ([]byte, error) {
+	out := make([]byte, 0, len(b)/2)
+	hi := -1
+	emit := func(v byte) error {
+		if len(out) >= 32<<20 {
+			return fmt.Errorf("ASCIIHex output too large")
+		}
+		out = append(out, v)
+		return nil
+	}
+	for _, c := range b {
+		if isWS(c) {
+			continue
+		}
+		if c == '>' {
+			if hi >= 0 {
+				if err := emit(byte(hi << 4)); err != nil {
+					return nil, err
+				}
+			}
+			return out, nil
+		}
+		n, ok := hexNibble(c)
+		if !ok {
+			return nil, fmt.Errorf("bad ASCIIHex digit %#x", c)
+		}
+		if hi < 0 {
+			hi = n
+			continue
+		}
+		if err := emit(byte(hi<<4 | n)); err != nil {
+			return nil, err
+		}
+		hi = -1
+	}
+	if hi >= 0 {
+		if err := emit(byte(hi << 4)); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func hexNibble(c byte) (int, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0'), true
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10, true
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func ascii85Decode(b []byte) ([]byte, error) {
+	out := make([]byte, 0, len(b))
+	var group [5]byte
+	n := 0
+	write := func(count int) error {
+		for i := count; i < 5; i++ {
+			group[i] = 'u'
+		}
+		var val uint32
+		for i := 0; i < 5; i++ {
+			val = val*85 + uint32(group[i]-'!')
+		}
+		raw := [4]byte{byte(val >> 24), byte(val >> 16), byte(val >> 8), byte(val)}
+		keep := 4
+		if count < 5 {
+			keep = count - 1
+		}
+		if len(out)+keep > 32<<20 {
+			return fmt.Errorf("ASCII85 output too large")
+		}
+		out = append(out, raw[:keep]...)
+		return nil
+	}
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if isWS(c) {
+			continue
+		}
+		if c == 'z' {
+			if n != 0 {
+				return nil, fmt.Errorf("ASCII85 z inside a group")
+			}
+			if len(out)+4 > 32<<20 {
+				return nil, fmt.Errorf("ASCII85 output too large")
+			}
+			out = append(out, 0, 0, 0, 0)
+			continue
+		}
+		if c == '~' {
+			if i+1 >= len(b) || b[i+1] != '>' {
+				return nil, fmt.Errorf("bad ASCII85 EOD")
+			}
+			if n == 1 {
+				return nil, fmt.Errorf("truncated ASCII85 group")
+			}
+			if n > 1 {
+				if err := write(n); err != nil {
+					return nil, err
+				}
+			}
+			return out, nil
+		}
+		if c < '!' || c > 'u' {
+			return nil, fmt.Errorf("bad ASCII85 byte %#x", c)
+		}
+		group[n] = c
+		n++
+		if n == 5 {
+			if err := write(5); err != nil {
+				return nil, err
+			}
+			n = 0
+		}
+	}
+	if n == 1 {
+		return nil, fmt.Errorf("truncated ASCII85 group")
+	}
+	if n > 1 {
+		if err := write(n); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func filterNames(v pdfValue) []string {

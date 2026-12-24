@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -365,6 +366,118 @@ func TestAnnotateZeroMarksIsByteCopy(t *testing.T) {
 	}
 	if res.Count != 0 || !bytes.Equal(mustRead(t, res.Path), raw) {
 		t.Fatal("out-of-range page was not skipped")
+	}
+}
+
+func TestAnnotateNullEncryptIsUnencrypted(t *testing.T) {
+	s := newTestService(t)
+	dir := t.TempDir()
+	raw := buildClassicPDF(t, classicOpts{nullEncrypt: true})
+	src := filepath.Join(dir, "book.pdf")
+	if err := os.WriteFile(src, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	doc := mustOpen(t, raw)
+	if _, ok := doc.trailer.get("Encrypt").(pdfNull); !ok {
+		t.Fatalf("Encrypt = %T", doc.trailer.get("Encrypt"))
+	}
+	book, err := s.AddBookPath(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.exportAnnotatedPDFToPath(filepath.Join(dir, "out.pdf"), ExportAnnotatedRequest{
+		BookID: book.ID,
+		Pages:  []AnnotatedPage{{Page: 1, Strokes: []AnnotatedStroke{{BlendMode: "Normal", Opacity: 1, Polygons: [][]float64{{1, 2, 3, 4, 5, 6}}}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Count != 1 {
+		t.Fatalf("count = %d", res.Count)
+	}
+}
+
+func TestDecodeStructuralTextFilters(t *testing.T) {
+	hexSt := &pdfStream{dict: &pdfDict{}, data: []byte("4D 61\n6E 20>99")}
+	hexSt.dict.set("Filter", pdfName("ASCIIHexDecode"))
+	got, err := decodeStream(hexSt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 4D 61 6E 20 is "Man ". '>' ends the stream, so the trailing 99 is not data.
+	if !bytes.Equal(got, []byte("Man ")) {
+		t.Fatalf("hex = %q", got)
+	}
+	odd := &pdfStream{dict: &pdfDict{}, data: []byte("4>")}
+	odd.dict.set("Filter", pdfName("ASCIIHexDecode"))
+	got, err = decodeStream(odd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One leftover nibble is padded with zero: 0x4 -> 0x40.
+	if !bytes.Equal(got, []byte{0x40}) {
+		t.Fatalf("odd hex = %x", got)
+	}
+
+	a85 := &pdfStream{dict: &pdfDict{}, data: []byte("9jqo^~>")}
+	a85.dict.set("Filter", pdfName("ASCII85Decode"))
+	got, err = decodeStream(a85)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, []byte("Man ")) {
+		t.Fatalf("ascii85 = %q", got)
+	}
+	partial := &pdfStream{dict: &pdfDict{}, data: []byte("5l~>")}
+	partial.dict.set("Filter", pdfName("ASCII85Decode"))
+	got, err = decodeStream(partial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "A" encodes as the two-character group 5l.
+	if !bytes.Equal(got, []byte{'A'}) {
+		t.Fatalf("partial ascii85 = %x", got)
+	}
+	zeros := &pdfStream{dict: &pdfDict{}, data: []byte("z~>")}
+	zeros.dict.set("Filter", pdfName("ASCII85Decode"))
+	got, err = decodeStream(zeros)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, []byte{0, 0, 0, 0}) {
+		t.Fatalf("z = %x", got)
+	}
+	lzw := &pdfStream{dict: &pdfDict{}, data: []byte{0}}
+	lzw.dict.set("Filter", pdfName("LZWDecode"))
+	if _, err := decodeStream(lzw); err == nil || !strings.Contains(err.Error(), "unsupported filter LZWDecode") {
+		t.Fatalf("lzw err = %v", err)
+	}
+}
+
+func TestAnnotateASCIIHexXRefStream(t *testing.T) {
+	s := newTestService(t)
+	dir := t.TempDir()
+	raw := buildASCIIHexXRefPDF(t)
+	src := filepath.Join(dir, "book.pdf")
+	if err := os.WriteFile(src, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if mustPage(t, mustOpen(t, raw), 1).get("MediaBox") == nil {
+		t.Fatal("ASCIIHex xref did not resolve the page")
+	}
+	book, err := s.AddBookPath(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.exportAnnotatedPDFToPath(filepath.Join(dir, "out.pdf"), ExportAnnotatedRequest{
+		BookID: book.ID,
+		Pages:  []AnnotatedPage{{Page: 1, Strokes: []AnnotatedStroke{{BlendMode: "Normal", Opacity: 1, Polygons: [][]float64{{1, 2, 3, 4, 5, 6}}}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Count != 1 {
+		t.Fatalf("count = %d", res.Count)
 	}
 }
 
@@ -990,11 +1103,12 @@ func writeInteropFixtures(t *testing.T, dir string) {
 }
 
 type classicOpts struct {
-	encrypt   bool
-	inherit   bool
-	rotate    int
-	crop      bool
-	streamPad int
+	encrypt     bool
+	nullEncrypt bool
+	inherit     bool
+	rotate      int
+	crop        bool
+	streamPad   int
 }
 
 func buildClassicPDF(t *testing.T, opt classicOpts) []byte {
@@ -1054,8 +1168,55 @@ func buildClassicPDF(t *testing.T, opt classicOpts) []byte {
 	enc := ""
 	if opt.encrypt {
 		enc = " /Encrypt 9 0 R"
+	} else if opt.nullEncrypt {
+		enc = " /Encrypt null"
 	}
 	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R%s >>\nstartxref\n%d\n%%%%EOF\n", maxID+1, enc, start)
+	return b.Bytes()
+}
+
+func buildASCIIHexXRefPDF(t *testing.T) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.5\n")
+	offs := map[int]int{}
+	writeObj := func(n int, body string) {
+		offs[n] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", n, body)
+	}
+	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	writeObj(2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>")
+	writeObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>")
+	stream := "q\nQ\n"
+	offs[4] = b.Len()
+	fmt.Fprintf(&b, "4 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", len(stream), stream)
+
+	const row = 5 // /W [1 2 2]
+	entries := make([]byte, 6*row)
+	put := func(i, typ, a, c int) {
+		p := entries[i*row : (i+1)*row]
+		p[0] = byte(typ)
+		p[1] = byte(a >> 8)
+		p[2] = byte(a)
+		p[3] = byte(c >> 8)
+		p[4] = byte(c)
+	}
+	put(0, 0, 0, 65535)
+	put(1, 1, offs[1], 0)
+	put(2, 1, offs[2], 0)
+	put(3, 1, offs[3], 0)
+	put(4, 1, offs[4], 0)
+	off5 := b.Len()
+	put(5, 1, off5, 0)
+	encoded := make([]byte, hex.EncodedLen(len(entries))+1)
+	hex.Encode(encoded, entries)
+	encoded[len(encoded)-1] = '>'
+	fmt.Fprintf(&b, "5 0 obj\n<< /Type /XRef /Size 6 /W [1 2 2] /Index [0 6] /Root 1 0 R /Filter /ASCIIHexDecode /Length %d >>\nstream\n", len(encoded))
+	if !bytes.HasPrefix(b.Bytes()[off5:], []byte("5 0 obj")) {
+		t.Fatalf("xref object is not at %d", off5)
+	}
+	b.Write(encoded)
+	fmt.Fprintf(&b, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", off5)
 	return b.Bytes()
 }
 
