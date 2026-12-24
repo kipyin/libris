@@ -9,9 +9,12 @@
   object URL, revoking it on `doc.destroy()`.
 - `PageCache` is a bounded LRU (default 6 canvases). Evicted canvases are passed to `disposeCanvas()`,
   which resets the 2D context, sets `canvas.width = 0; canvas.height = 0` and detaches the canvas from
-  the DOM so WebKit/WebView2 release its backing store immediately.
-- `renderPage()` renders a page once, cleans up the pdf.js page object in `finally` and caches the
-  canvas. `closeDocument()` clears the cache and cleans up/destroys the document.
+  the DOM so WebKit/WebView2 release its backing store immediately. `cacheKey()` names a cached canvas
+  from the page number, rounded box size, and background.
+- `closeDocument()` clears the cache and cleans up/destroys the document.
+
+`pdf-bridge.js` provides `openByUrl`, `openByBlob`, `PageCache`, `disposeCanvas`, `cacheKey`, and
+`closeDocument`. Page rendering is consolidated in `frontend/app/js/pdfdoc.js`'s `renderPageToCanvas()`.
 
 Folio integration lives in `frontend/app/js/pdfdoc.js`, which exposes `openBookDocument(meta)`
 (native books use `window.mygo.call("Service.PDFURL", nativeId)`, browser books use

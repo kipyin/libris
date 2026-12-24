@@ -153,41 +153,6 @@ export class PageCache {
   }
 }
 
-// Page render with the cache. Caller must not hold onto returned canvases across evictions,
-// or should call cache.take(key) to take ownership.
-export async function renderPage(doc, cache, pageNum, boxW, boxH, opts = {}) {
-  const background = opts.background || '#ffffff';
-  const key = cacheKey(pageNum, boxW, boxH, background);
-  const hit = cache.get(key);
-  if (hit) return hit;
-  const page = await doc.getPage(pageNum);
-  let canvas = null;
-  try {
-    const vp1 = page.getViewport({ scale: 1 });
-    const scale = Math.min(boxW / vp1.width, boxH / vp1.height);
-    const vp = page.getViewport({ scale });
-    canvas = document.createElement('canvas');
-    canvas.width = Math.round(boxW);
-    canvas.height = Math.round(boxH);
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = background;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    const ox = Math.round((canvas.width - vp.width) / 2);
-    const oy = Math.round((canvas.height - vp.height) / 2);
-    ctx.save();
-    ctx.translate(ox, oy);
-    await page.render({ canvasContext: ctx, viewport: vp, intent: 'display', annotationMode: pdfjsLib.AnnotationMode.ENABLE }).promise;
-    ctx.restore();
-    cache.put(key, canvas);
-    return canvas;
-  } catch (err) {
-    if (canvas) disposeCanvas(canvas);
-    throw err;
-  } finally {
-    page.cleanup();
-  }
-}
-
 // Call when a book is closed or the window goes to the background.
 export async function closeDocument(doc, cache) {
   cache?.clear();
