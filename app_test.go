@@ -24,7 +24,11 @@ func newTestService(t *testing.T) *Service {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	return &Service{db: db, files: map[int64]string{}}
+	token, err := generateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Service{db: db, files: map[int64]string{}, backups: map[string]*backupSession{}, token: token}
 }
 
 func writeTestPDF(t *testing.T, size int) string {
@@ -140,6 +144,137 @@ func TestServePDFRejectsForeignOrigin(t *testing.T) {
 	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Fatal("foreign origin was allowed")
 	}
+}
+
+func TestPDFURLIncludesDistinctTokens(t *testing.T) {
+	s1 := newTestService(t)
+	s2 := newTestService(t)
+	pdf := writeTestPDF(t, 128)
+	b1, err := s1.AddBookPath(pdf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := s2.AddBookPath(pdf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.token == "" || s2.token == "" {
+		t.Fatal("token empty")
+	}
+	if s1.token == s2.token {
+		t.Fatal("two services issued the same token")
+	}
+	if !isTokenHex(s1.token) || !isTokenHex(s2.token) {
+		t.Fatalf("token is not 64 lowercase hex chars: %d %d", len(s1.token), len(s2.token))
+	}
+	got1, err := s1.PDFURL(b1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got2, err := s2.PDFURL(b2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want1 := fmt.Sprintf("%s/pdf/%s/%d.pdf", s1.baseURL, s1.token, b1.ID)
+	want2 := fmt.Sprintf("%s/pdf/%s/%d.pdf", s2.baseURL, s2.token, b2.ID)
+	if got1 != want1 {
+		t.Fatalf("PDFURL = %q, want %q", got1, want1)
+	}
+	if got2 != want2 {
+		t.Fatalf("PDFURL = %q, want %q", got2, want2)
+	}
+}
+
+func TestValidateTokenRejectsEmpty(t *testing.T) {
+	s := newTestService(t)
+	if !s.validateToken(s.token) {
+		t.Fatal("service token should validate")
+	}
+	if s.validateToken("") {
+		t.Fatal("empty got accepted")
+	}
+	issued := s.token
+	s.token = ""
+	if s.validateToken(issued) || s.validateToken("") {
+		t.Fatal("empty service token accepted")
+	}
+	book, err := s.AddBookPath(writeTestPDF(t, 128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/pdf/%s/%d.pdf", issued, book.ID), nil)
+	rec := httptest.NewRecorder()
+	s.handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 after clearing token", rec.Code)
+	}
+}
+
+func TestServePDFRejectsBadToken(t *testing.T) {
+	s := newTestService(t)
+	path := writeTestPDF(t, 512)
+	book, err := s.AddBookPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdf := mustRead(t, path)
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"missing", fmt.Sprintf("/pdf/%d.pdf", book.ID)},
+		{"wrong", fmt.Sprintf("/pdf/deadbeef/%d.pdf", book.ID)},
+		{"empty", fmt.Sprintf("/pdf//%d.pdf", book.ID)},
+		{"extra", fmt.Sprintf("/pdf/%s/%d.pdf/extra", s.token, book.ID)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			rec := httptest.NewRecorder()
+			s.handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403; body=%q", rec.Code, rec.Body.String())
+			}
+			if bytes.Contains(rec.Body.Bytes(), pdf) {
+				t.Fatal("response leaked PDF bytes")
+			}
+		})
+	}
+}
+
+func TestServePDFRejectsBadIDs(t *testing.T) {
+	s := newTestService(t)
+	if _, err := s.AddBookPath(writeTestPDF(t, 64)); err != nil {
+		t.Fatal(err)
+	}
+	cases := []string{
+		fmt.Sprintf("/pdf/%s/abc.pdf", s.token),
+		fmt.Sprintf("/pdf/%s/0.pdf", s.token),
+		fmt.Sprintf("/pdf/%s/-1.pdf", s.token),
+		fmt.Sprintf("/pdf/%s/99999.pdf", s.token),
+	}
+	for _, p := range cases {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		s.handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s status = %d, want 404; body=%q", p, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func isTokenHex(tok string) bool {
+	if len(tok) != 64 {
+		return false
+	}
+	for _, c := range tok {
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func TestPDFURLReopensPathFromDatabase(t *testing.T) {

@@ -16,7 +16,7 @@ import {
 
 export { MAX_CANVASES, disposeCanvas, openByUrl };
 
-// One bounded LRU for every rendered page bitmap. The bridge's renderPage() owns eviction, and an evicted
+// One bounded LRU for every rendered page bitmap. PageCache owns eviction (used by renderPageToCanvas()), and an evicted
 // canvas is zeroed (width = height = 0) before it is dropped, so WebView releases its backing store.
 export const pageCache = new PageCache(MAX_CANVASES);
 
@@ -53,12 +53,10 @@ export async function openBookDocument(meta) {
   return openByBlob(blob);
 }
 
-/** A book's PDF as a Blob: native books are read from the loopback server, browser books from IndexedDB. */
+/** A browser book's PDF from IndexedDB. Native books stay on disk and go through the Go export. */
 export async function loadBookBlob(meta) {
   if (meta && meta.nativeId != null) {
-    const res = await fetch(await nativePdfUrl(meta.nativeId));
-    if (!res.ok) throw new Error(`The PDF file for this book is missing (HTTP ${res.status}).`);
-    return res.blob();
+    throw new Error('Native books cannot be buffered into JS memory via loadBookBlob; use the native Go export/backup pipeline.');
   }
   return store.getFile(meta.id);
 }
