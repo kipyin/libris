@@ -41,6 +41,8 @@ type Service struct {
 	mu      sync.Mutex
 	files   map[int64]string // book id -> absolute path, only paths the user has added
 	backups map[string]*backupSession
+	// saveDialog overrides mygo.Dialog.Save. Nil uses the real dialog.
+	saveDialog func(mygo.SaveDialogOptions) (string, error)
 }
 
 func newService() (*Service, error) {
@@ -98,7 +100,7 @@ func (s *Service) handler() http.Handler {
 			h.Set("Access-Control-Allow-Origin", origin)
 			h.Set("Vary", "Origin")
 			if backup {
-				h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+				h.Set("Access-Control-Allow-Methods", "POST, OPTIONS")
 			} else {
 				h.Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
 			}

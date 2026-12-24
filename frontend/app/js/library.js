@@ -1,6 +1,6 @@
 // Import PDFs into the library and export them back out with annotations flattened in.
 
-import { openBlobPdf, openNativePdf, closeBookDocument, loadBookBlob, releaseCanvas, readMeta, readOutline, renderPageToCanvas, canvasToBlob } from './pdfdoc.js';
+import { openBlobPdf, openNativePdf, loadBookBlob, releaseCanvas, readMeta, readOutline, renderPageToCanvas, canvasToBlob } from './pdfdoc.js';
 import { chooseLook } from './textures.js';
 import { bookDims } from './book3d.js';
 import { strokePolygons, strokeLook } from './ink.js';
@@ -336,11 +336,11 @@ async function exportAnnotatedNative(meta, name) {
     return { savedNative: true, canceled: !!res?.canceled, path: res?.path || '', name, count: res?.count || 0 };
   }
   const doc = await openNativePdf(meta.nativeId);
+  const pages = [];
+  let count = 0;
   try {
     const d = bookDims(meta.pages, meta.aspect);
     const boxAspect = d.Wp / d.Hp;
-    const pages = [];
-    let count = 0;
     for (const [pageNum, strokes] of marks) {
       if (pageNum < 1 || pageNum > doc.numPages) continue;
       const page = await doc.getPage(pageNum);
@@ -362,11 +362,14 @@ async function exportAnnotatedNative(meta, name) {
         page.cleanup();
       }
     }
-    const res = await call('Service.ExportAnnotatedPDF', { bookId: Number(meta.nativeId), defaultName: name, pages });
-    return { savedNative: true, canceled: !!res?.canceled, path: res?.path || '', name, count: res?.count ?? count };
   } finally {
-    await closeBookDocument(doc).catch(() => {});
+    // Drop the temporary document before the Save dialog blocks inside Go.
+    // closeBookDocument would also wipe the reader's shared page cache.
+    try { await doc.cleanup(); } catch {}
+    await doc.destroy().catch(() => {});
   }
+  const res = await call('Service.ExportAnnotatedPDF', { bookId: Number(meta.nativeId), defaultName: name, pages });
+  return { savedNative: true, canceled: !!res?.canceled, path: res?.path || '', name, count: res?.count ?? count };
 }
 
 export async function exportAnnotated(meta) {

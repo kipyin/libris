@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/zlib"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo"
 )
 
 func TestBackupStreamsNativeBook(t *testing.T) {
@@ -134,7 +138,7 @@ func TestBackupTokenBeforeJobLookup(t *testing.T) {
 	if preRec.Code != http.StatusNoContent {
 		t.Fatalf("preflight = %d", preRec.Code)
 	}
-	if got := preRec.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(got, "POST") {
+	if got := preRec.Header().Get("Access-Control-Allow-Methods"); got != "POST, OPTIONS" {
 		t.Fatalf("backup Allow-Methods = %q", got)
 	}
 	foreign := httptest.NewRequest(http.MethodPost, "/backup/"+s.token+"/"+sess.JobID+"/entry?name=a.txt", strings.NewReader("x"))
@@ -516,6 +520,285 @@ func TestAnnotateHybridXRefStm(t *testing.T) {
 	out := mustRead(t, dest)
 	if !bytes.HasPrefix(out[startXRefOf(t, out):], []byte("xref\n")) {
 		t.Fatal("hybrid file should keep a classic incremental xref")
+	}
+}
+
+func TestSaveDialogDoesNotSwallowErrors(t *testing.T) {
+	s := newTestService(t)
+	src := filepath.Join(t.TempDir(), "book.pdf")
+	if err := os.WriteFile(src, buildClassicPDF(t, classicOpts{}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	book, err := s.AddBookPath(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("save dialog failed")
+	cases := []struct {
+		name    string
+		dest    string
+		err     error
+		cancel  bool
+		wantErr error
+	}{
+		{name: "canceled", dest: "", err: mygo.ErrCanceled, cancel: true},
+		{name: "empty path", dest: "", err: nil, cancel: true},
+		{name: "dialog error", dest: "", err: boom, wantErr: boom},
+	}
+	for _, tc := range cases {
+		t.Run("backup/"+tc.name, func(t *testing.T) {
+			s.saveDialog = func(mygo.SaveDialogOptions) (string, error) { return tc.dest, tc.err }
+			got, err := s.BackupBegin(context.Background(), "Folio.zip")
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v", err)
+				}
+				if got.Canceled {
+					t.Fatal("dialog error was reported as canceled")
+				}
+				return
+			}
+			if err != nil || !got.Canceled {
+				t.Fatalf("session = %+v, err = %v", got, err)
+			}
+		})
+		t.Run("export/"+tc.name, func(t *testing.T) {
+			s.saveDialog = func(mygo.SaveDialogOptions) (string, error) { return tc.dest, tc.err }
+			got, err := s.ExportAnnotatedPDF(context.Background(), ExportAnnotatedRequest{BookID: book.ID, DefaultName: "out.pdf"})
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v", err)
+				}
+				if got.Canceled {
+					t.Fatal("dialog error was reported as canceled")
+				}
+				return
+			}
+			if err != nil || !got.Canceled {
+				t.Fatalf("result = %+v, err = %v", got, err)
+			}
+		})
+	}
+}
+
+func TestAnnotateHybridFreePlaceholderKeepsCompressedPage(t *testing.T) {
+	s := newTestService(t)
+	dir := t.TempDir()
+	raw := buildHybridFreePagePDF(t)
+	src := filepath.Join(dir, "book.pdf")
+	if err := os.WriteFile(src, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if mustPage(t, mustOpen(t, raw), 1).get("MediaBox") == nil {
+		t.Fatal("compressed page was hidden by the classic free placeholder")
+	}
+	book, err := s.AddBookPath(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dir, "out.pdf")
+	res, err := s.exportAnnotatedPDFToPath(dest, ExportAnnotatedRequest{
+		BookID: book.ID,
+		Pages:  []AnnotatedPage{{Page: 1, Strokes: []AnnotatedStroke{{BlendMode: "Normal", Opacity: 1, Polygons: [][]float64{{1, 2, 3, 4, 5, 6}}}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Count != 1 {
+		t.Fatalf("count = %d", res.Count)
+	}
+	if mustPage(t, mustOpen(t, mustRead(t, dest)), 1).get("Contents") == nil {
+		t.Fatal("annotated hybrid file did not round-trip")
+	}
+}
+
+func TestAnnotateKeepsEncryptFromOlderTrailer(t *testing.T) {
+	s := newTestService(t)
+	raw := buildEncryptedIncrementalPDF(t)
+	src := filepath.Join(t.TempDir(), "book.pdf")
+	if err := os.WriteFile(src, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	book, err := s.AddBookPath(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.exportAnnotatedPDFToPath(filepath.Join(t.TempDir(), "out.pdf"), ExportAnnotatedRequest{
+		BookID: book.ID,
+		Pages:  []AnnotatedPage{{Page: 1, Strokes: []AnnotatedStroke{{BlendMode: "Normal", Opacity: 1, Polygons: [][]float64{{1, 2, 3, 4, 5, 6}}}}}},
+	})
+	if !errors.Is(err, errEncrypted) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAnnotateIndirectContentsAndKids(t *testing.T) {
+	s := newTestService(t)
+	dir := t.TempDir()
+	raw := buildIndirectPageArraysPDF(t)
+	src := filepath.Join(dir, "book.pdf")
+	if err := os.WriteFile(src, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	book, err := s.AddBookPath(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dir, "out.pdf")
+	if _, err := s.exportAnnotatedPDFToPath(dest, ExportAnnotatedRequest{
+		BookID: book.ID,
+		Pages:  []AnnotatedPage{{Page: 1, Strokes: []AnnotatedStroke{{BlendMode: "Normal", Opacity: 1, Polygons: [][]float64{{1, 2, 3, 4, 5, 6}}}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	doc := mustOpen(t, mustRead(t, dest))
+	contents, ok := mustPage(t, doc, 1).get("Contents").(*pdfArray)
+	if !ok || len(contents.items) != 4 {
+		t.Fatalf("contents = %#v", mustPage(t, doc, 1).get("Contents"))
+	}
+	refs := make([]pdfRef, len(contents.items))
+	for i, it := range contents.items {
+		ref, ok := it.(pdfRef)
+		if !ok {
+			t.Fatalf("contents[%d] = %T", i, it)
+		}
+		refs[i] = ref
+	}
+	if refs[1] != (pdfRef{num: 13, gen: 0}) || refs[2] != (pdfRef{num: 14, gen: 0}) {
+		t.Fatalf("spliced contents = %v", refs)
+	}
+	if refs[0].num == 12 || refs[3].num == 12 {
+		t.Fatal("indirect contents array was wrapped instead of flattened")
+	}
+}
+
+func TestParseRefRequiresPositiveObject(t *testing.T) {
+	sc := newScanner(strings.NewReader("1 0 R"))
+	v, err := sc.parseNumberOrRef()
+	ref, ok := v.(pdfRef)
+	if err != nil || !ok || ref != (pdfRef{num: 1, gen: 0}) {
+		t.Fatalf("1 0 R = %v (%T) err=%v", v, v, err)
+	}
+	for _, in := range []string{"0 0 R", "4 -1 R"} {
+		sc = newScanner(strings.NewReader(in))
+		v, err = sc.parseNumberOrRef()
+		if err != nil {
+			t.Fatalf("%s: %v", in, err)
+		}
+		if _, ok := v.(pdfRef); ok {
+			t.Fatalf("%s parsed as a reference", in)
+		}
+	}
+}
+
+func TestAnnotateReexportPreservesExtGState(t *testing.T) {
+	s := newTestService(t)
+	dir := t.TempDir()
+	raw := buildClassicPDF(t, classicOpts{})
+	src := filepath.Join(dir, "book.pdf")
+	if err := os.WriteFile(src, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	book, err := s.AddBookPath(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stroke := func(mode string, opacity float64) []AnnotatedPage {
+		return []AnnotatedPage{{Page: 1, Strokes: []AnnotatedStroke{{
+			RGB: [3]float64{1, 0, 0}, Opacity: opacity, BlendMode: mode,
+			Polygons: [][]float64{{10, 10, 40, 10, 40, 40}},
+		}}}}
+	}
+	once := filepath.Join(dir, "once.pdf")
+	if _, err := s.exportAnnotatedPDFToPath(once, ExportAnnotatedRequest{BookID: book.ID, Pages: stroke("Normal", 0.9)}); err != nil {
+		t.Fatal(err)
+	}
+	book2, err := s.AddBookPath(once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	twice := filepath.Join(dir, "twice.pdf")
+	if _, err := s.exportAnnotatedPDFToPath(twice, ExportAnnotatedRequest{BookID: book2.ID, Pages: stroke("Multiply", 0.5)}); err != nil {
+		t.Fatal(err)
+	}
+	doc := mustOpen(t, mustRead(t, twice))
+	page := mustPage(t, doc, 1)
+	res, err := doc.resolveDict(page.get("Resources"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext, err := doc.resolveDict(res.get("ExtGState"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGS(t, doc, ext, "LibrisGS0", "Normal", 0.9)
+	assertGS(t, doc, ext, "LibrisGS1", "Multiply", 0.5)
+}
+
+func TestAnnotateSkipsStrokesWithoutValidPolygon(t *testing.T) {
+	s := newTestService(t)
+	dir := t.TempDir()
+	raw := buildClassicPDF(t, classicOpts{})
+	src := filepath.Join(dir, "book.pdf")
+	if err := os.WriteFile(src, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	book, err := s.AddBookPath(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dir, "out.pdf")
+	res, err := s.exportAnnotatedPDFToPath(dest, ExportAnnotatedRequest{
+		BookID: book.ID,
+		Pages: []AnnotatedPage{{Page: 1, Strokes: []AnnotatedStroke{
+			{BlendMode: "Normal", Opacity: 1, Polygons: [][]float64{{1, 2, 3, 4}}},
+			{BlendMode: "Multiply", Opacity: 0.5, Polygons: [][]float64{{1, 2, 3, 4, 5}}},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Count != 0 {
+		t.Fatalf("count = %d", res.Count)
+	}
+	if !bytes.Equal(mustRead(t, dest), raw) {
+		t.Fatal("strokes with no valid polygon still rewrote the PDF")
+	}
+}
+
+func assertGS(t *testing.T, doc *pdfDoc, ext *pdfDict, name, blend string, opacity float64) {
+	t.Helper()
+	ref, ok := ext.get(name).(pdfRef)
+	if !ok {
+		t.Fatalf("%s = %T", name, ext.get(name))
+	}
+	obj, err := doc.object(ref.num)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, ok := obj.(*pdfDict)
+	if !ok {
+		t.Fatalf("%s object = %T", name, obj)
+	}
+	if !nameIs(d.get("BM"), blend) {
+		t.Fatalf("%s blend = %v", name, d.get("BM"))
+	}
+	for _, key := range []string{"ca", "CA"} {
+		got, ok := floatOf(d.get(key))
+		if !ok || got < opacity-1e-6 || got > opacity+1e-6 {
+			t.Fatalf("%s %s = %v", name, key, d.get(key))
+		}
+	}
+}
+
+func floatOf(v pdfValue) (float64, bool) {
+	switch n := v.(type) {
+	case pdfReal:
+		return float64(n), true
+	case pdfInt:
+		return float64(n), true
+	default:
+		return 0, false
 	}
 }
 
@@ -917,6 +1200,93 @@ func buildHybridPDF(t *testing.T) []byte {
 	fmt.Fprintf(&b, "xref\n0 2\n0000000000 65535 f \n%010d 00000 n \n", offs[1])
 	fmt.Fprintf(&b, "4 2\n%010d 00000 n \n%010d 00000 n \n", offs[4], offs[5])
 	fmt.Fprintf(&b, "trailer\n<< /Size 6 /Root 1 0 R /XRefStm %d >>\nstartxref\n%d\n%%%%EOF\n", offs[5], start)
+	return b.Bytes()
+}
+
+func buildHybridFreePagePDF(t *testing.T) []byte {
+	t.Helper()
+	// Page 4 lives in object stream 3. The classic table marks 4 free
+	// (0000000000 65535 f) while /XRefStm keeps the type-2 entry.
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.5\n")
+	offs := map[int]int{}
+	writeObj := func(n int, body string) {
+		offs[n] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", n, body)
+	}
+	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	writeObj(2, "<< /Type /Pages /Count 1 /Kids [4 0 R] >>")
+	page := "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R >>"
+	head := "4 0 "
+	rawStm := append([]byte(head), []byte(page)...)
+	offs[3] = b.Len()
+	fmt.Fprintf(&b, "3 0 obj\n<< /Type /ObjStm /N 1 /First %d /Length %d >>\nstream\n", len(head), len(rawStm))
+	b.Write(rawStm)
+	b.WriteString("\nendstream\nendobj\n")
+	stream := "q\nQ\n"
+	offs[5] = b.Len()
+	fmt.Fprintf(&b, "5 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", len(stream), stream)
+	stm := []byte{2, 3, 0}
+	offs[6] = b.Len()
+	fmt.Fprintf(&b, "6 0 obj\n<< /Type /XRef /Size 7 /W [1 1 1] /Index [4 1] /Length %d >>\nstream\n", len(stm))
+	b.Write(stm)
+	b.WriteString("\nendstream\nendobj\n")
+	start := b.Len()
+	fmt.Fprintf(&b, "xref\n0 7\n")
+	fmt.Fprintf(&b, "0000000000 65535 f \n")
+	fmt.Fprintf(&b, "%010d 00000 n \n", offs[1])
+	fmt.Fprintf(&b, "%010d 00000 n \n", offs[2])
+	fmt.Fprintf(&b, "%010d 00000 n \n", offs[3])
+	fmt.Fprintf(&b, "0000000000 65535 f \n")
+	fmt.Fprintf(&b, "%010d 00000 n \n", offs[5])
+	fmt.Fprintf(&b, "%010d 00000 n \n", offs[6])
+	fmt.Fprintf(&b, "trailer\n<< /Size 7 /Root 1 0 R /XRefStm %d >>\nstartxref\n%d\n%%%%EOF\n", offs[6], start)
+	return b.Bytes()
+}
+
+func buildEncryptedIncrementalPDF(t *testing.T) []byte {
+	t.Helper()
+	base := buildClassicPDF(t, classicOpts{encrypt: true})
+	prev := startXRefOf(t, base)
+	var b bytes.Buffer
+	b.Write(base)
+	start := b.Len()
+	fmt.Fprintf(&b, "xref\n0 1\n0000000000 65535 f \n")
+	fmt.Fprintf(&b, "trailer\n<< /Size 6 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n", prev, start)
+	return b.Bytes()
+}
+
+func buildIndirectPageArraysPDF(t *testing.T) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	offs := map[int]int{}
+	writeObj := func(n int, body string) {
+		offs[n] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", n, body)
+	}
+	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	writeObj(2, "<< /Type /Pages /Count 1 /Kids 8 0 R >>")
+	writeObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 12 0 R >>")
+	writeObj(8, "[ 3 0 R ]")
+	writeObj(12, "[ 13 0 R 14 0 R ]")
+	stream := "q\nQ\n"
+	for _, n := range []int{13, 14} {
+		offs[n] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", n, len(stream), stream)
+	}
+	start := b.Len()
+	maxID := 14
+	fmt.Fprintf(&b, "xref\n0 %d\n0000000000 65535 f \n", maxID+1)
+	for id := 1; id <= maxID; id++ {
+		off := offs[id]
+		if off == 0 {
+			fmt.Fprintf(&b, "0000000000 65535 f \n")
+			continue
+		}
+		fmt.Fprintf(&b, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", maxID+1, start)
 	return b.Bytes()
 }
 
