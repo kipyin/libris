@@ -44,21 +44,16 @@ describe('pdfdoc page cache bridge', () => {
 });
 
 describe('loadBookBlob', () => {
-  test('reads native books from the loopback URL', async () => {
-    globalThis.mygo = { call: async () => 'http://127.0.0.1:43210/pdf/7' };
-    const blob = new Blob(['%PDF-1.7']);
-    let asked = null;
-    globalThis.fetch = async (url) => {
-      asked = url;
-      return { ok: true, status: 200, blob: async () => blob };
+  test('refuses to buffer a native book into the JS heap', async () => {
+    let fetched = false;
+    globalThis.mygo = { call: async () => 'http://127.0.0.1:43210/pdf/tok/7.pdf' };
+    globalThis.fetch = async () => {
+      fetched = true;
+      return { ok: true, status: 200, blob: async () => new Blob(['%PDF-1.7']) };
     };
-    expect(await loadBookBlob({ id: 'b1', nativeId: 7 })).toBe(blob);
-    expect(asked).toBe('http://127.0.0.1:43210/pdf/7');
-  });
-
-  test('fails clearly when the native file cannot be fetched', async () => {
-    globalThis.mygo = { call: async () => 'http://127.0.0.1:43210/pdf/7' };
-    globalThis.fetch = async () => ({ ok: false, status: 404 });
-    await expect(loadBookBlob({ id: 'b1', nativeId: 7 })).rejects.toThrow(/missing.*404/i);
+    await expect(loadBookBlob({ id: 'b1', nativeId: 7 })).rejects.toThrow(
+      'Native books cannot be buffered into JS memory via loadBookBlob; use the native Go export/backup pipeline.',
+    );
+    expect(fetched).toBe(false);
   });
 });
