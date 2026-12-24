@@ -1,0 +1,13 @@
+{
+  "name": "libris",
+  "private": true,
+  "type": "module",
+  "version": "2026.12.0",
+  "scripts": {
+    "dev": "mygo dev",
+    "build": "mygo build"
+  },
+  "devDependencies": {
+    "mygo-cli": "1.0.0-beta.15"
+  }
+}

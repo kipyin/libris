@@ -2,3 +2,5 @@
 /libris
 mygo.ts
 .DS_Store
+node_modules/
+build/
