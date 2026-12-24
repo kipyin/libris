@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { MAX_CANVASES, nativePdfUrl, pageCache, releaseCanvas, takeCanvas } from './pdfdoc.js';
+import { MAX_CANVASES, loadBookBlob, nativePdfUrl, pageCache, releaseCanvas, takeCanvas } from './pdfdoc.js';
 
 afterEach(() => {
   delete globalThis.mygo;
+  delete globalThis.fetch;
   pageCache.clear();
 });
 
@@ -39,5 +40,25 @@ describe('pdfdoc page cache bridge', () => {
     releaseCanvas(c);
     expect(c.width).toBe(0);
     expect(pageCache.size).toBe(0);
+  });
+});
+
+describe('loadBookBlob', () => {
+  test('reads native books from the loopback URL', async () => {
+    globalThis.mygo = { call: async () => 'http://127.0.0.1:43210/pdf/7' };
+    const blob = new Blob(['%PDF-1.7']);
+    let asked = null;
+    globalThis.fetch = async (url) => {
+      asked = url;
+      return { ok: true, status: 200, blob: async () => blob };
+    };
+    expect(await loadBookBlob({ id: 'b1', nativeId: 7 })).toBe(blob);
+    expect(asked).toBe('http://127.0.0.1:43210/pdf/7');
+  });
+
+  test('fails clearly when the native file cannot be fetched', async () => {
+    globalThis.mygo = { call: async () => 'http://127.0.0.1:43210/pdf/7' };
+    globalThis.fetch = async () => ({ ok: false, status: 404 });
+    await expect(loadBookBlob({ id: 'b1', nativeId: 7 })).rejects.toThrow(/missing.*404/i);
   });
 });

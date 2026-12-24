@@ -3,6 +3,7 @@
 // you were, bookmarks, all you marked and wrote, and the settings. Bringing one back never takes anything away.
 import { loadShelves, saveShelves } from './arrange.js';
 import { fromOf, relay } from './leaves.js';
+import { loadBookBlob } from './pdfdoc.js';
 import * as store from './store.js';
 import { unzip, zip } from './zip.js';
 
@@ -16,8 +17,8 @@ export async function makeBackup(metas, step = () => {}) {
   const marks = {};
   const names = new Set();
   for (const m of metas) {
-    const pdf = await store.getFile(m.id);
-    if (!pdf) continue;
+    const pdf = await loadBookBlob(m);
+    if (!pdf) throw new Error(`The PDF file for "${m.title || m.id}" is missing.`);
     const base = [m.author, m.title].filter(Boolean).join(' - ').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 110) || m.id;
     let name = base;
     for (let k = 2; names.has(name.toLowerCase()); k++) name = `${base} (${k})`;

@@ -53,6 +53,16 @@ export async function openBookDocument(meta) {
   return openByBlob(blob);
 }
 
+/** A book's PDF as a Blob: native books are read from the loopback server, browser books from IndexedDB. */
+export async function loadBookBlob(meta) {
+  if (meta && meta.nativeId != null) {
+    const res = await fetch(await nativePdfUrl(meta.nativeId));
+    if (!res.ok) throw new Error(`The PDF file for this book is missing (HTTP ${res.status}).`);
+    return res.blob();
+  }
+  return store.getFile(meta.id);
+}
+
 /** Open a Blob (e.g. a File chosen in a browser <input type=file>) without copying it into an ArrayBuffer. */
 export async function openBlobPdf(blob) {
   return openByBlob(blob);

@@ -1,6 +1,6 @@
 // Import PDFs into the library and export them back out with annotations flattened in.
 
-import { openBlobPdf, openNativePdf, releaseCanvas, readMeta, readOutline, renderPageToCanvas, canvasToBlob } from './pdfdoc.js';
+import { openBlobPdf, openNativePdf, loadBookBlob, releaseCanvas, readMeta, readOutline, renderPageToCanvas, canvasToBlob } from './pdfdoc.js';
 import { chooseLook } from './textures.js';
 import { bookDims } from './book3d.js';
 import { strokePolygons, strokeLook } from './ink.js';
@@ -280,7 +280,7 @@ function boxToPdf(u, v, page, boxAspect) {
 
 export async function exportAnnotated(meta) {
   const { PDFDocument, rgb, BlendMode } = await import('../vendor/pdf-lib/pdf-lib.esm.min.js');
-  const blob = await store.getFile(meta.id);
+  const blob = await loadBookBlob(meta);
   if (!blob) throw new Error('The PDF file is missing.');
   const bytes = await blob.arrayBuffer();
   const marks = await store.getMarks(meta.id);
