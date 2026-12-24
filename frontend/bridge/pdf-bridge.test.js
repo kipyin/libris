@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import * as bridge from './pdf-bridge.js';
 import { MAX_CANVASES, PageCache, cacheKey, disposeCanvas } from './pdf-bridge.js';
 
 function fakeCanvas(w = 800, h = 1000) {
@@ -16,6 +17,12 @@ function fakeCanvas(w = 800, h = 1000) {
   };
   return canvas;
 }
+
+describe('pdf-bridge exports', () => {
+  test('does not export a page renderer', () => {
+    expect('renderPage' in bridge).toBe(false);
+  });
+});
 
 describe('disposeCanvas', () => {
   test('resets the transform, zeroes width and height, and detaches from the DOM', () => {

@@ -16,7 +16,7 @@ import {
 
 export { MAX_CANVASES, disposeCanvas, openByUrl };
 
-// One bounded LRU for every rendered page bitmap. The bridge's renderPage() owns eviction, and an evicted
+// One bounded LRU for every rendered page bitmap. PageCache owns eviction (used by renderPageToCanvas()), and an evicted
 // canvas is zeroed (width = height = 0) before it is dropped, so WebView releases its backing store.
 export const pageCache = new PageCache(MAX_CANVASES);
 
