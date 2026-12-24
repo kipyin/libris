@@ -53,16 +53,19 @@ func (s *Service) ExportAnnotatedPDF(ctx context.Context, req ExportAnnotatedReq
 	if _, ok := s.pathFor(req.BookID); !ok {
 		return ExportAnnotatedResult{}, fmt.Errorf("book %d not found", req.BookID)
 	}
-	dest, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+	dest, err := s.chooseSavePath(mygo.SaveDialogOptions{
 		Parent:      mygo.CallerWindow(ctx),
 		Title:       "Export Annotated PDF",
 		DefaultPath: req.DefaultName,
 		Filters:     []mygo.FileFilter{{Name: "PDF", Extensions: []string{"pdf"}, MIMETypes: []string{"application/pdf"}}},
 	})
-	if err != nil && !errors.Is(err, mygo.ErrCanceled) && dest != "" {
+	if err != nil {
+		if errors.Is(err, mygo.ErrCanceled) {
+			return ExportAnnotatedResult{Canceled: true}, nil
+		}
 		return ExportAnnotatedResult{}, err
 	}
-	if errors.Is(err, mygo.ErrCanceled) || dest == "" {
+	if dest == "" {
 		return ExportAnnotatedResult{Canceled: true}, nil
 	}
 	return s.exportAnnotatedPDFToPath(dest, req)
@@ -97,7 +100,7 @@ func (s *Service) exportAnnotatedPDFToPath(destPath string, req ExportAnnotatedR
 	count := 0
 	for _, p := range req.Pages {
 		for _, st := range p.Strokes {
-			if len(st.Polygons) > 0 {
+			if hasValidPolygon(st) {
 				count++
 			}
 		}
@@ -146,7 +149,7 @@ func appendAnnotations(dst *os.File, src io.ReadSeeker, size int64, req ExportAn
 			continue
 		}
 		for _, st := range p.Strokes {
-			if len(st.Polygons) == 0 {
+			if !hasValidPolygon(st) {
 				continue
 			}
 			wanted[p.Page] = append(wanted[p.Page], st)
@@ -178,9 +181,15 @@ func appendAnnotations(dst *os.File, src io.ReadSeeker, size int64, req ExportAn
 		pages = append(pages, n)
 	}
 	sort.Ints(pages)
+	taken := map[string]struct{}{}
+	for _, n := range pages {
+		if err := collectExtGStateNames(doc, found[n].resources, taken); err != nil {
+			return 0, err
+		}
+	}
 	for _, n := range pages {
 		hit := found[n]
-		body, used, err := contentFor(hit.strokes, gsByKey, w)
+		body, used, err := contentFor(hit.strokes, gsByKey, taken, w)
 		if err != nil {
 			return 0, err
 		}
@@ -193,7 +202,11 @@ func appendAnnotations(dst *os.File, src io.ReadSeeker, size int64, req ExportAn
 			return 0, err
 		}
 		page := hit.dict.clone()
-		page.set("Contents", wrapContents(hit.dict.get("Contents"), prefix, pdfRef{num: overNum, gen: 0}))
+		wrapped, err := wrapContents(doc, hit.dict.get("Contents"), prefix, pdfRef{num: overNum, gen: 0})
+		if err != nil {
+			return 0, err
+		}
+		page.set("Contents", wrapped)
 		page.set("Resources", merged)
 		gen := 0
 		if ent, ok := doc.xref[hit.ref.num]; ok {
@@ -220,13 +233,16 @@ type gsDef struct {
 	name string
 }
 
-func contentFor(strokes []AnnotatedStroke, gsByKey map[gsKey]gsDef, w *objWriter) ([]byte, map[string]pdfRef, error) {
+func contentFor(strokes []AnnotatedStroke, gsByKey map[gsKey]gsDef, taken map[string]struct{}, w *objWriter) ([]byte, map[string]pdfRef, error) {
 	var b strings.Builder
 	// The prefix stream did `q`. `Q` throws away graphics state the original
 	// page left behind, then `q` ... `Q` brackets the marks.
 	b.WriteString("Q\nq\n")
 	used := map[string]pdfRef{}
 	for _, st := range strokes {
+		if !hasValidPolygon(st) {
+			continue
+		}
 		op, blend, err := normInk(st)
 		if err != nil {
 			return nil, nil, err
@@ -235,7 +251,7 @@ func contentFor(strokes []AnnotatedStroke, gsByKey map[gsKey]gsDef, w *objWriter
 		gs, ok := gsByKey[key]
 		if !ok {
 			num := w.alloc()
-			name := fmt.Sprintf("LibrisGS%d", len(gsByKey))
+			name := nextExtGStateName(taken)
 			gs = gsDef{ref: pdfRef{num: num, gen: 0}, name: name}
 			dict := &pdfDict{}
 			dict.set("Type", pdfName("ExtGState"))
@@ -269,6 +285,48 @@ func contentFor(strokes []AnnotatedStroke, gsByKey map[gsKey]gsDef, w *objWriter
 	return []byte(b.String()), used, nil
 }
 
+func hasValidPolygon(st AnnotatedStroke) bool {
+	for _, poly := range st.Polygons {
+		if len(poly) >= 6 && len(poly)%2 == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func nextExtGStateName(taken map[string]struct{}) string {
+	for k := 0; ; k++ {
+		name := fmt.Sprintf("LibrisGS%d", k)
+		if _, ok := taken[name]; ok {
+			continue
+		}
+		taken[name] = struct{}{}
+		return name
+	}
+}
+
+func collectExtGStateNames(doc *pdfDoc, resources pdfValue, taken map[string]struct{}) error {
+	if resources == nil {
+		return nil
+	}
+	res, err := doc.resolveDict(resources)
+	if err != nil {
+		return err
+	}
+	ev := res.get("ExtGState")
+	if ev == nil {
+		return nil
+	}
+	ext, err := doc.resolveDict(ev)
+	if err != nil {
+		return err
+	}
+	for _, k := range ext.keys {
+		taken[k] = struct{}{}
+	}
+	return nil
+}
+
 func normInk(st AnnotatedStroke) (float64, string, error) {
 	switch st.BlendMode {
 	case "Normal", "Multiply":
@@ -278,16 +336,26 @@ func normInk(st AnnotatedStroke) (float64, string, error) {
 	return clamp01(st.Opacity), st.BlendMode, nil
 }
 
-func wrapContents(orig pdfValue, prefix, overlay pdfRef) *pdfArray {
+func wrapContents(doc *pdfDoc, orig pdfValue, prefix, overlay pdfRef) (*pdfArray, error) {
 	a := &pdfArray{}
 	a.items = append(a.items, prefix)
-	if arr, ok := orig.(*pdfArray); ok {
+	if ref, ok := orig.(pdfRef); ok {
+		obj, err := doc.derefContents(ref)
+		if err != nil {
+			return nil, err
+		}
+		if arr, ok := obj.(*pdfArray); ok {
+			a.items = append(a.items, arr.items...)
+		} else {
+			a.items = append(a.items, ref)
+		}
+	} else if arr, ok := orig.(*pdfArray); ok {
 		a.items = append(a.items, arr.items...)
 	} else if orig != nil {
 		a.items = append(a.items, orig)
 	}
 	a.items = append(a.items, overlay)
-	return a
+	return a, nil
 }
 
 func ensureNL(f *os.File) error {
@@ -648,16 +716,22 @@ func (f *pdfDoc) loadChain(start int64) error {
 		secs = append(secs, sec)
 		off = sec.prev
 	}
+	merged := &pdfDict{}
 	for i := len(secs) - 1; i >= 0; i-- {
 		for n, e := range secs[i].entries {
 			f.xref[n] = e
 		}
-		f.trailer = secs[i].trailer
+		if tr := secs[i].trailer; tr != nil {
+			for ki, k := range tr.keys {
+				merged.set(k, tr.vals[ki])
+			}
+		}
 		f.xrefStream = secs[i].isStream
 	}
-	if f.trailer == nil {
+	if len(merged.keys) == 0 {
 		return fmt.Errorf("pdf trailer is missing")
 	}
+	f.trailer = merged
 	return nil
 }
 
@@ -744,9 +818,16 @@ func (f *pdfDoc) parseClassic() (*xrefSec, error) {
 		if err != nil {
 			return nil, fmt.Errorf("xref stream at %d: %w", stmOff, err)
 		}
-		merged := stmEntries
+		merged := make(map[int]xrefEnt, len(entries)+len(stmEntries))
 		for n, e := range entries {
 			merged[n] = e
+		}
+		for n, e := range stmEntries {
+			// ISO 32000-1 §7.5.8.4: an active /XRefStm entry wins over the
+			// classic table's free placeholder for the same object.
+			if e.typ != 0 || entries[n].typ == 0 {
+				merged[n] = e
+			}
 		}
 		entries = merged
 	}
@@ -774,7 +855,7 @@ func (f *pdfDoc) readXRefStreamObject() (map[int]xrefEnt, *pdfDict, error) {
 	if err := f.sc.expectKeyword("obj"); err != nil {
 		return nil, nil, err
 	}
-	val, err := f.parseBody()
+	val, err := f.parseBody(true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1064,6 +1145,23 @@ func absInt(x int) int {
 	return x
 }
 
+// derefContents resolves an indirect /Contents value without reading a stream
+// body. A page's content stream can be many megabytes; only an array of
+// references needs to be parsed so it can be spliced flat.
+func (f *pdfDoc) derefContents(ref pdfRef) (pdfValue, error) {
+	if v, ok := f.cache[ref.num]; ok {
+		return v, nil
+	}
+	ent, ok := f.xref[ref.num]
+	if !ok || ent.typ == 0 {
+		return nil, fmt.Errorf("object %d is not in the xref", ref.num)
+	}
+	if ent.typ == 2 {
+		return f.object(ref.num)
+	}
+	return f.readFileObject(ent.a, ref.num, false)
+}
+
 func (f *pdfDoc) object(num int) (pdfValue, error) {
 	if v, ok := f.cache[num]; ok {
 		return v, nil
@@ -1079,7 +1177,7 @@ func (f *pdfDoc) object(num int) (pdfValue, error) {
 	if ent.typ == 2 {
 		v, err = f.objStmValue(int(ent.a), ent.b)
 	} else {
-		v, err = f.readFileObject(ent.a, num)
+		v, err = f.readFileObject(ent.a, num, true)
 	}
 	if err != nil {
 		return nil, err
@@ -1088,7 +1186,7 @@ func (f *pdfDoc) object(num int) (pdfValue, error) {
 	return v, nil
 }
 
-func (f *pdfDoc) readFileObject(off int64, want int) (pdfValue, error) {
+func (f *pdfDoc) readFileObject(off int64, want int, loadStream bool) (pdfValue, error) {
 	if err := f.sc.seek(off); err != nil {
 		return nil, err
 	}
@@ -1108,9 +1206,12 @@ func (f *pdfDoc) readFileObject(off int64, want int) (pdfValue, error) {
 	if want != 0 && int(num) != want {
 		return nil, fmt.Errorf("xref %d points at object %d", want, num)
 	}
-	val, err := f.parseBody()
+	val, err := f.parseBody(loadStream)
 	if err != nil {
 		return nil, err
+	}
+	if _, skip := val.(*pdfStream); skip && !loadStream {
+		return val, nil
 	}
 	if err := f.sc.skipWS(); err != nil {
 		return nil, err
@@ -1121,7 +1222,7 @@ func (f *pdfDoc) readFileObject(off int64, want int) (pdfValue, error) {
 	return val, nil
 }
 
-func (f *pdfDoc) parseBody() (pdfValue, error) {
+func (f *pdfDoc) parseBody(loadStream bool) (pdfValue, error) {
 	v, err := f.sc.parseValue()
 	if err != nil {
 		return nil, err
@@ -1129,6 +1230,9 @@ func (f *pdfDoc) parseBody() (pdfValue, error) {
 	d, ok := v.(*pdfDict)
 	if !ok || !f.sc.peekKeyword("stream") {
 		return v, nil
+	}
+	if !loadStream {
+		return &pdfStream{dict: d}, nil
 	}
 	return f.finishStream(d)
 }
@@ -1224,7 +1328,7 @@ func (f *pdfDoc) loadObjStm(stmNum int) (*objStm, error) {
 	if !ok || ent.typ != 1 {
 		return nil, fmt.Errorf("object stream %d is not stored in the file", stmNum)
 	}
-	v, err := f.readFileObject(ent.a, stmNum)
+	v, err := f.readFileObject(ent.a, stmNum, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1335,7 +1439,15 @@ func (f *pdfDoc) walkPages(ref pdfRef, pageNum int, inh inherited, ids map[int]s
 	if err != nil {
 		return 0, err
 	}
-	kids, hasKids := d.get("Kids").(*pdfArray)
+	kidsVal := d.get("Kids")
+	if kidsRef, ok := kidsVal.(pdfRef); ok {
+		obj, err := f.object(kidsRef.num)
+		if err != nil {
+			return 0, err
+		}
+		kidsVal = obj
+	}
+	kids, hasKids := kidsVal.(*pdfArray)
 	if nameIs(d.get("Type"), "Page") || !hasKids {
 		if strokes, ok := wanted[pageNum]; ok {
 			merged := inh.with(d)
@@ -1944,7 +2056,7 @@ func (s *scanner) parseNumberOrRef() (pdfValue, error) {
 	}
 	tokMark := s.pos()
 	tok, err := s.readToken()
-	if err == nil && tok == "R" {
+	if err == nil && tok == "R" && iv > 0 && gv >= 0 {
 		return pdfRef{num: int(iv), gen: int(gv)}, nil
 	}
 	s.seek(tokMark)

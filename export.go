@@ -37,19 +37,29 @@ type backupSession struct {
 
 // BackupBegin asks where to save the library ZIP, then opens a streaming session.
 func (s *Service) BackupBegin(ctx context.Context, defaultName string) (BackupSession, error) {
-	dest, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+	dest, err := s.chooseSavePath(mygo.SaveDialogOptions{
 		Parent:      mygo.CallerWindow(ctx),
 		Title:       "Save Backup",
 		DefaultPath: defaultName,
 		Filters:     []mygo.FileFilter{{Name: "Folio Backup", Extensions: []string{"zip"}, MIMETypes: []string{"application/zip"}}},
 	})
-	if err != nil && !errors.Is(err, mygo.ErrCanceled) && dest != "" {
+	if err != nil {
+		if errors.Is(err, mygo.ErrCanceled) {
+			return BackupSession{Canceled: true}, nil
+		}
 		return BackupSession{}, err
 	}
-	if errors.Is(err, mygo.ErrCanceled) || dest == "" {
+	if dest == "" {
 		return BackupSession{Canceled: true}, nil
 	}
 	return s.backupBeginAtPath(dest)
+}
+
+func (s *Service) chooseSavePath(opts mygo.SaveDialogOptions) (string, error) {
+	if s != nil && s.saveDialog != nil {
+		return s.saveDialog(opts)
+	}
+	return mygo.Dialog.Save(opts)
 }
 
 func (s *Service) backupBeginAtPath(destPath string) (BackupSession, error) {

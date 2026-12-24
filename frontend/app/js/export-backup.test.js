@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { openByUrl } from '../../bridge/pdf-bridge.js';
 import { makeBackup } from './backup.js';
 import { exportAnnotated } from './library.js';
+import { pageCache } from './pdfdoc.js';
 import { unzip } from './zip.js';
 
 const root = join(import.meta.dir, '../../..');
@@ -240,6 +242,54 @@ describe('native annotated export', () => {
     expect(stroke.polygons[0].length).toBeGreaterThanOrEqual(6);
     expect(Math.max(...stroke.polygons[0].filter((_, i) => i % 2 === 1))).toBeGreaterThan(0);
     expect(calls.some((c) => c[0] === 'Service.PDFURL' && c[1] === 3)).toBe(true);
+  }, 60000);
+
+  test('destroys the temporary pdf.js document before the save dialog and keeps the reader page cache', async () => {
+    const probe = await openByUrl(pathToFileURL(join(fixtures, 'classic.pdf')).href);
+    const proto = Object.getPrototypeOf(probe);
+    const origCleanup = proto.cleanup;
+    const origDestroy = proto.destroy;
+    await origDestroy.call(probe);
+    const order = [];
+    proto.cleanup = async function cleanup() {
+      order.push('cleanup');
+      return origCleanup.call(this);
+    };
+    proto.destroy = async function destroy() {
+      order.push('destroy');
+      return origDestroy.call(this);
+    };
+    const canvas = { width: 40, height: 50, getContext() { return { setTransform() {} }; }, remove() {} };
+    pageCache.put('reader-page', canvas);
+    memory.marks.push({
+      bookId: 'n1',
+      page: 1,
+      strokes: [{ tool: 'pen', pts: [0.2, 0.2, 0.5, 0.4], w: 0.02, c: [255, 0, 0], a: 1 }],
+    });
+    globalThis.mygo = {
+      call: async (method, ...args) => {
+        if (method === 'Service.ExportAnnotatedPDF') order.push('export');
+        if (method === 'Service.PDFURL') return pathToFileURL(join(fixtures, 'classic.pdf')).href;
+        if (method === 'Service.ExportAnnotatedPDF') return { canceled: false, path: '/tmp/marked.pdf', count: 1 };
+        throw new Error(method);
+      },
+    };
+    try {
+      await exportAnnotated({ id: 'n1', nativeId: 3, fileName: 'classic.pdf', pages: 1, aspect: 0.75 });
+      const cleanupAt = order.indexOf('cleanup');
+      const destroyAt = order.indexOf('destroy');
+      const exportAt = order.indexOf('export');
+      expect(cleanupAt).toBeGreaterThanOrEqual(0);
+      expect(destroyAt).toBeGreaterThan(cleanupAt);
+      expect(exportAt).toBeGreaterThan(destroyAt);
+      expect(pageCache.get('reader-page')).toBe(canvas);
+      expect(canvas.width).toBe(40);
+      expect(canvas.height).toBe(50);
+    } finally {
+      proto.cleanup = origCleanup;
+      proto.destroy = origDestroy;
+      pageCache.delete('reader-page');
+    }
   }, 60000);
 });
 
