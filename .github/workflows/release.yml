@@ -112,8 +112,6 @@ jobs:
             echo "| Windows（x64） | [libris-setup-${version}-amd64.exe](${base}/libris-setup-${version}-amd64.exe) |"
             echo "| Windows（arm64） | [libris-setup-${version}-arm64.exe](${base}/libris-setup-${version}-arm64.exe) |"
             echo
-            echo "> 首次安装下载上面的安装包即可；应用内自动更新会使用下方文件，无需手动下载。"
-            echo
             echo "## 更新内容"
             echo
             awk -v version="$version" '
