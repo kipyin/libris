@@ -1,71 +1,73 @@
 # Libris
 
-Libris 是面向 macOS（Apple Silicon / Intel）和 Windows（x64 / ARM64）的本地离线 PDF 3D 书架与阅读器，基于 [MyGo](https://github.com/egoist/mygo) 封装 [Folio](https://github.com/proclus381/folio) 的书架与 PDF.js 阅读器。当前仅支持 PDF（不支持 EPUB），没有跨设备同步，也没有 Linux 安装包。
+English | [简体中文](README.zh-CN.md)
 
-![Libris 3D 书架（日光）](https://github.com/user-attachments/assets/7a41fdc3-706b-4ea8-bec3-61a9cc96161f)
+Libris is a local, offline 3D PDF bookshelf and reader for macOS (Apple Silicon / Intel) and Windows (x64 / ARM64). It wraps [Folio](https://github.com/proclus381/folio)'s bookshelf and PDF.js reader in [MyGo](https://github.com/egoist/mygo). It supports PDF only (no EPUB), has no cross-device sync, and has no Linux builds.
 
-## 主要能力与使用契约
+![Libris 3D bookshelf in daylight](https://github.com/user-attachments/assets/7a41fdc3-706b-4ea8-bec3-61a9cc96161f)
 
-- **3D 书架与环境氛围**：导入 PDF 后生成立体书脊与封面，可在 `Light and room` 中切换房间灯光、墙面主题与 `Dark pages`（暗色页面）。阅读时按需通过 HTTP Range 流式读取 PDF，不会把整本大文件读入内存。
+## Features and Contracts
 
-![Libris 夜间书架（黑墙与油灯）](https://github.com/user-attachments/assets/2260ae19-56a5-4a41-b32f-6d7cfc8e0ab0)
+- **3D bookshelf and room lighting**: Importing PDFs generates 3D spines and covers. Switch room lighting, wall themes, and `Dark pages` under `Light and room`. PDFs stream on demand over HTTP Range requests instead of loading entire large files into memory.
 
-- **阅读与批注工具**：双页展开阅读，内置钢笔、铅笔、高亮、橡皮、阅读放大镜（`Reading glass`）、书签（`Bookmark`）与全文搜索（`Search`）。
+![Libris night bookshelf with dark walls and oil lamp](https://github.com/user-attachments/assets/2260ae19-56a5-4a41-b32f-6d7cfc8e0ab0)
 
-![Libris 双页阅读与批注](https://github.com/user-attachments/assets/0079287c-d4f2-46bd-90c2-0d989e7f7089)
+- **Reading and annotation tools**: Two-page spread view with pen, pencil, highlighter, eraser, `Reading glass`, `Bookmark`, and full-text `Search`.
 
-- **文件存储与备份契约**：原生导入**不会**把 PDF 复制进独立书库，原文件保留在原路径（移动或删除原文件会导致无法打开），导入不等于备份。需要整库备份时，可在 `Settings` 中导出为 ZIP（包含 PDF、封面与标记），并在另一台设备或重装后恢复。
-- **带批注导出 PDF**：导出到新位置时，会在原 PDF 上追加增量更新，保留原文件与原有内容不变，不覆盖原件。
-- **自动更新**：支持通过 GitHub Releases 下载并校验签名更新。
+![Libris two-page spread with annotations](https://github.com/user-attachments/assets/0079287c-d4f2-46bd-90c2-0d989e7f7089)
 
-## 下载与安装
+- **Storage and backup contract**: Native import leaves PDFs at their original paths on disk and does **not** copy them into a separate library (moving or deleting the original file breaks opening it). Importing is not a backup. To back up your whole library, export a ZIP archive (PDFs, covers, and annotations) from `Settings`, and restore it on another machine or after reinstalling.
+- **Annotated PDF export**: Exporting writes an incremental update to a new file, leaving the original PDF and its contents untouched.
+- **Auto-updates**: Downloads and verifies signed updates from GitHub Releases.
 
-前往 [GitHub Releases 最新版本](https://github.com/kipyin/libris/releases/latest) 下载对应平台的安装包（当前首个公开版本为 `v2026.12.0`）：
+## Download and Install
 
-| 平台 | 安装包 | 说明 |
+Download the installer for your platform from [GitHub Releases (latest)](https://github.com/kipyin/libris/releases/latest) (first public release: `v2026.12.0`):
+
+| Platform | Installer | Notes |
 | --- | --- | --- |
-| macOS（Apple Silicon / Intel） | `.dmg` 通用安装包 | 需 macOS 13.0 及以上，已签名并公证 |
-| Windows（x64 / ARM64） | `.exe` 安装包 | 首版暂未做代码签名，安装时系统可能弹出 SmartScreen 提示 |
+| macOS (Apple Silicon / Intel) | Universal `.dmg` | Requires macOS 13.0 or later; signed and notarized |
+| Windows (x64 / ARM64) | `.exe` installer | Unsigned in the initial release; Windows SmartScreen may warn on install |
 
-## 常用操作
+## Common Tasks
 
-### 日常使用
+### Daily Usage
 
-- **导入书籍**：点击右上角 `Add PDFs` 选择单个或多个 PDF，或选择 `A folder, as a shelf` 按文件夹导入。
-- **选书与阅读**：在书架上点击书脊或使用方向键选书并打开；阅读时可翻页、使用批注工具、搜索全文或导出带批注的 PDF。
-- **整库备份与恢复**：在 `Settings` 中导出整库 ZIP 备份；重装或更换设备后，在同一入口导入该 ZIP 即可恢复书架、封面与标记。
+- **Add books**: Click `Add PDFs` in the top-right corner to pick one or more PDFs, or choose `A folder, as a shelf` to import a folder.
+- **Browse and read**: Click a spine on the shelf or use the arrow keys to pick and open a book. While reading, turn pages, annotate, search full text, or export an annotated PDF.
+- **Back up and restore**: Export a full-library ZIP backup in `Settings`. After reinstalling or switching machines, import that ZIP from the same menu to restore your shelves, covers, and annotations.
 
-### 常用快捷键
+### Keyboard Shortcuts
 
-- **书架**：`←` / `→` 选书，`Enter` 或空格打开，`D` 查看详情（`About this book`），`I` 打开索引（`All books`），`⌘O` / `Ctrl+O` 导入 PDF。
-- **阅读**：`→` / `PageDown` 翻页，`M` 开关放大镜（`Reading glass`），`B` 添加或取消书签（`Bookmark`），`E` 切换橡皮。
+- **Bookshelf**: `←` / `→` to select a book, `Enter` or `Space` to open, `D` for `About this book`, `I` for `All books`, `⌘O` / `Ctrl+O` to import PDFs.
+- **Reader**: `→` / `PageDown` to turn pages, `M` to toggle `Reading glass`, `B` to add or remove a `Bookmark`, `E` to switch to the eraser.
 
-### 借助 AI 操作项目
+### Working with an AI Assistant
 
-如果你通过 AI 助手在本地启动或验证项目，可以直接发送类似下面的指令：
+If you use an AI assistant to run or verify the project locally, you can send prompts like:
 
-- **本地启动开发版**：「帮我安装依赖并启动 Libris 本地开发版，确认窗口能正常打开。」
-- **运行全部测试**：「帮我运行 Libris 的 Go 和前端测试，完成后告诉我通过了多少项、有没有失败。」
+- **Start dev mode**: "Install dependencies and start Libris in dev mode, then confirm the app window opens."
+- **Run all tests**: "Run both the Go and frontend tests for Libris, and tell me how many passed and whether anything failed."
 
-## 本地开发与测试
+## Local Development and Testing
 
-前置环境：Go 1.27+、Bun。
+Prerequisites: Go 1.27+, Bun.
 
 ```bash
-bun install      # 安装 mygo-cli 等依赖
-bun run dev      # 启动本地开发版（调用 mygo dev）
-bun run build    # 本地打包（调用 mygo build）
-go test ./...    # 运行 Go 后端与导出测试
-bun test         # 运行前端与桥接测试（4 个测试文件，34 项用例）
+bun install      # Install dependencies such as mygo-cli
+bun run dev      # Start local dev mode (runs mygo dev)
+bun run build    # Build locally (runs mygo build)
+go test ./...    # Run Go backend and export tests
+bun test         # Run frontend and bridge tests (4 test files, 34 tests)
 ```
 
-说明：`mygo.config.ts` 中包含正式签名与公证配置，普通本地环境运行 `bun run build` 不会自动完成签名。另外，不要把 `scripts/bootstrap-libris.sh` 当作普通开发安装步骤，它会重新克隆上游仓库并覆盖 `frontend/app/`。
+Note: `mygo.config.ts` includes release signing and notarization settings, so running `bun run build` locally will not sign the app automatically. Do not run `scripts/bootstrap-libris.sh` as a normal setup step—it re-clones the upstream repository and overwrites `frontend/app/`.
 
-## 进阶入口与致谢
+## Further Reading and Credits
 
-- 更新记录：[CHANGELOG.md](CHANGELOG.md)
-- PDF 流式读取与导出桥接说明：[frontend/bridge/README.md](frontend/bridge/README.md)
-- 应用与更新配置：[mygo.config.ts](mygo.config.ts)
-- 发布工作流：[.github/workflows/release.yml](.github/workflows/release.yml)
+- Release notes: [CHANGELOG.md](CHANGELOG.md)
+- PDF streaming and export bridge: [frontend/bridge/README.md](frontend/bridge/README.md)
+- App and updater config: [mygo.config.ts](mygo.config.ts)
+- Release workflow: [.github/workflows/release.yml](.github/workflows/release.yml)
 
-Libris 的书架与阅读器前端基于 [proclus381/folio](https://github.com/proclus381/folio)，桌面容器基于 [MyGo](https://github.com/egoist/mygo)。
+Libris builds its bookshelf and reader frontend on [proclus381/folio](https://github.com/proclus381/folio) and its desktop shell on [MyGo](https://github.com/egoist/mygo).
